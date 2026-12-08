@@ -22,26 +22,36 @@
 
 from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
+from types import SimpleNamespace
 
 import pytest
 import tokenspeed_engine.scheduler as ts
+import torch
 
 from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
+    CacheLayerOwnership,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheFieldSpec,
     pack,
 )
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import CachePoolSpec
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+    FULL_ATTENTION,
+    CacheGroupSpec,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
     OffloadFieldWorkspace,
     compute_offload_capacity,
     plan_cache_storage,
 )
+from tokenspeed.runtime.layers.attention.registry import _narrow_spec_for_pp
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
-def geometry():
+def geometry(*, full_field_id="full", hot_field_id="hot"):
     group = CacheGroupSpec(
         group_id="history",
         attn_kind="full_history",
@@ -55,8 +65,8 @@ def geometry():
             (
                 group,
                 (
-                    CacheFieldSpec("full", "full", (8, 1, 32), "bfloat16"),
-                    CacheFieldSpec("hot", "hot", (8, 1, 32), "bfloat16"),
+                    CacheFieldSpec(full_field_id, "full", (8, 1, 32), "bfloat16"),
+                    CacheFieldSpec(hot_field_id, "hot", (8, 1, 32), "bfloat16"),
                 ),
             ),
         ),
@@ -65,7 +75,7 @@ def geometry():
         alignment=256,
         max_padding_fraction=0.25,
     )
-    config = KVOffloadPolicy(("hot",), 64, 4, 16, 1, 1 << 20, True, 0, ()).bind(
+    config = KVOffloadPolicy((hot_field_id,), 64, 4, 16, 1, 1 << 20, True, 0, ()).bind(
         request_slots=8, device_rows=1024
     )
     return layout, (group,), config
@@ -360,22 +370,69 @@ def test_large_query_hash_scratch_is_prepaid():
     config = replace(
         config,
         hot_tokens=4096,
-        reserved_tokens=8,
+        reserved_tokens=16,
         topk=2048,
-        queries=8,
-        device_rows=8 * (4096 + 8),
+        queries=16,
+        device_rows=8 * (4096 + 16),
     )
     plan = plan_cache_storage(layout.bind(1), groups, offload=config)
     metadata = dict(plan.workspaces[0].metadata)
-    assert metadata["entry_dest"] == 8 * 8 * 2048
-    assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 32768
-    smaller = replace(config, queries=4)
-    small_metadata = smaller.metadata_counts()
-    assert small_metadata["hash_keys"] == small_metadata["hash_owners"] == 8 * 16384
+    assert metadata["entry_dest"] == 8 * 16 * 2048
+    assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 65536
     # The allocator consumes exactly this list, so the global-table mode cannot
     # allocate a separate unbudgeted per-request hash after admission.
     assert metadata == config.metadata_counts()
-    assert config.temporary_bytes() == smaller.temporary_bytes()
+
+
+@pytest.mark.parametrize(
+    "limit,entries",
+    [(229568, 0), (229567, 8 * 32768), (99 * 1024, 8 * 32768)],
+)
+def test_w8_hash_budget_includes_full_cta_scratch(monkeypatch, limit, entries):
+    # Simulate devices with enough room for the entire CTA, one byte too
+    # little, or a lower capacity that cannot even hold the packed table.
+    # The current device can always fit the table.
+    device = torch.device("cuda:1")
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda selected_device: SimpleNamespace(
+            shared_memory_per_block_optin=limit if selected_device == device else 229568
+        ),
+    )
+    layout, groups, config = geometry(
+        full_field_id="layer.0.full", hot_field_id="layer.1.hot"
+    )
+    config = replace(
+        config,
+        hot_tokens=8192,
+        reserved_tokens=1032,
+        queries=8,
+        topk=2048,
+        device_rows=8 * 9224,
+    )
+    memory_plan = layout.bind(1)
+    plan = plan_cache_storage(memory_plan, groups, offload=config, device=device)
+    metadata = dict(plan.workspaces[0].metadata)
+    assert metadata["hash_keys"] == metadata["hash_owners"] == entries
+
+    spec = CachePoolSpec(
+        family="mha",
+        memory_plan=memory_plan,
+        layer_types=(FULL_ATTENTION,) * 2,
+        cache_group_specs=groups,
+        token_capacity=memory_plan.prefix_granularity,
+        storage_plan=plan,
+    )
+    owner = CacheLayerOwnership(2, 0, (1, 2))
+    narrowed = _narrow_spec_for_pp(spec, owner, device=device)
+    assert (
+        tuple(field.field_id for field in narrowed.memory_plan.fields)
+        == config.field_ids
+    )
+    assert narrowed.storage_plan.workspaces == plan.workspaces
 
 
 def test_history_rows_can_exceed_int32_without_expanding_hot_reads():

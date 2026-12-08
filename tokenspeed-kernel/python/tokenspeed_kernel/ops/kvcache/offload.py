@@ -20,6 +20,7 @@
 
 """Public sparse KV residency API; NVIDIA uses the CuTe DSL implementation."""
 
+import torch
 from tokenspeed_kernel.ops.kvcache.cute_dsl import (
     accepted_ids,
     current_slots,
@@ -36,18 +37,38 @@ from tokenspeed_kernel.ops.kvcache.cute_dsl import (
     seed_rows,
 )
 
+_MAX_PACKED_SLOTS = 24 * 1024
 
-def hash_geometry(queries: int, topk: int) -> tuple[int, bool]:
-    """Return table slots and shared placement for a fixed selection geometry.
 
-    At most 128 KiB of int64 keys and int32 owners leaves scan scratch on all
-    supported NVIDIA architectures. Larger shapes use budgeted global tables.
+def hash_geometry(
+    queries: int, topk: int, *, device: torch.device | str | None = None
+) -> tuple[int, bool]:
+    """Return table slots and shared placement on the cache device.
+
+    With no explicit device, use the current CUDA device. CPU planning
+    conservatively budgets a global table.
     """
     entries = queries * topk
     if entries <= 0:
         raise ValueError("offload selection width must be positive")
-    slots = 1 << (2 * entries - 1).bit_length()
-    return slots, slots * (8 + 4) <= 128 * 1024
+    pow2 = 1 << (2 * entries - 1).bit_length()
+    three_half = ((entries * 3 + 1) // 2 + 1023) & ~1023
+    if min(pow2, three_half) > _MAX_PACKED_SLOTS or torch.version.hip is not None:
+        return pow2, False
+    if device is None:
+        if not torch.cuda.is_available():
+            return pow2, False
+    elif torch.device(device).type != "cuda":
+        return pow2, False
+
+    limit = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    # HashResolve allocates 32 int32 scan counters, int64 current slots, the
+    # packed table, and uint16 positions. The table starts at a 16-byte boundary.
+    scratch = 32 * 4 + ((queries * 8 + 15) // 16) * 16 + entries * 2
+    for slots in (pow2, three_half):
+        if slots <= _MAX_PACKED_SLOTS and slots * 8 + scratch <= limit:
+            return slots, True
+    return pow2, False
 
 
 __all__ = [
