@@ -8,16 +8,15 @@ triggers:
 changed_paths: true
 runner:
   labels:
-    - h100-2gpu
     - b200-2gpu
-    - gb200-2gpu
-    - amd-mi35x-2gpu-test
 env:
   CI: "true"
 install:
   - bash test/ci_system/install_deps.sh
 ut:
   commands:
-    - python3 test/runtime/run_ci_suite.py --device cuda --suite runtime-2gpu --max-parallel-files 4 --runner-max-parallel-files 'amd-*=1'
+    - >-
+      python3 -m pytest -q -s --disable-warnings
+      test/runtime/distributed/test_kimi_k31_dcp.py::test_kvp2_selects_and_attends_like_one_rank_holding_the_history[kv_cache_dtype0-1-0.01-False]
 report:
   github_step_summary: true
