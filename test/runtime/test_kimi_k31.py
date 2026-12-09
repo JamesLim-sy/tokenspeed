@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2758,6 +2759,11 @@ def _prefill_then_decode_twice(
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 
+    def stage(name):
+        event = dict(rank=torch.distributed.get_rank(), time=time.time(), stage=name)
+        print(f"KVP-STAGE {json.dumps(event)}", file=sys.stderr, flush=True)
+
+    stage("prefill")
     prefill = _extend_forward(
         attention, comm, router, pool, hidden, prefix=0, end=prompt, blocks=blocks
     )
@@ -2793,12 +2799,14 @@ def _prefill_then_decode_twice(
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.no_grad(), torch.cuda.stream(stream):
+        stage("decode eager")
         eager = attention(
             step_positions, step_hidden, decode_ctx, comm, projection_out=None
         ).clone()
         selection = router.sparse_topk.decode
         selection = (selection.topk_indices.clone(), selection.topk_lens.clone())
     torch.cuda.synchronize()
+    stage("decode capture")
     graph = torch.cuda.CUDAGraph()
     with torch.no_grad(), capture_session(graph), torch.cuda.graph(
         graph, stream=stream
@@ -2819,8 +2827,10 @@ def _prefill_then_decode_twice(
         block_tables=blocks,
         for_graph_replay=True,
     )
+    stage("replay")
     graph.replay()
     torch.cuda.synchronize()
+    stage("replay done")
     return prefill, eager, captured, selection
 
 

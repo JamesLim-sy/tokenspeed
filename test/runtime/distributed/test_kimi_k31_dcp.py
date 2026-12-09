@@ -26,7 +26,10 @@ index keys, are dealt across the two ranks, so every selection and attention
 step exchanges candidates and partials over NCCL.
 """
 
+import faulthandler
+import json
 import sys
+import time
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -44,6 +47,17 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=240, suite="runtime-2gpu", exclusive_group="process-groups")
 
 _HEADS = 12
+
+
+def _probe(stage, **values):
+    event = dict(
+        rank=dist.get_rank(),
+        stage=stage,
+        time=time.time(),
+        seq=dist.group.WORLD._get_sequence_number_for_group(),
+        **values,
+    )
+    print(f"KVP-PROBE {json.dumps(event)}", file=sys.stderr, flush=True)
 
 
 def _rank_heads(attention, rank: int) -> None:
@@ -207,6 +221,11 @@ def _selection_case(
     )
     blocks = [9, 2, 7, 4, 11, 6, 1, 8, 3, 10]
     run = dict(prompt=prompt, spec_width=spec_width, blocks=blocks)
+    _probe(
+        "KVP2 start",
+        owned=sharded[2].takes_owned_decode_topk(sharded[0].attn_mqa),
+        offload=sharded[2].offloads_sparse_kv(sharded[0].attn_mqa),
+    )
     if value_tail:
         assert sharded[0].owned_decode_value_weight() is not None
         tail, projecting = _prepare_value_tail()
@@ -225,8 +244,12 @@ def _selection_case(
             assert launches and not tail_calls.call_count
     else:
         *outputs, (slots, counts) = _prefill_then_decode_twice(*sharded, hidden, **run)
+    _probe("KVP2 done; KVP1 reference start")
     *expected, (expected_slots, expected_counts) = _prefill_then_decode_twice(
         *whole, hidden, **run
+    )
+    _probe(
+        "reference done", owned=sharded[2].takes_owned_decode_topk(sharded[0].attn_mqa)
     )
     if sharded[2].takes_owned_decode_topk(sharded[0].attn_mqa):
         # Each rank keeps the selected keys it owns, as local slots.
@@ -236,7 +259,9 @@ def _selection_case(
             sharded[2].cache_placement(sharded[0].attn_mqa),
         )
         total = counts.clone()
+        _probe("all_reduce enter", shape=list(total.shape))
         dist.all_reduce(total)
+        _probe("all_reduce enqueued")
         assert (total == 512).all()
     else:
         assert (counts == 512).all()
@@ -382,7 +407,20 @@ def _worker(
     # The dense delegate sizes its prefix chunks from the launch's chunk size.
     global_server_args_dict.update(mapping=mapping, chunked_prefill_size=8192)
     initialize_comm_backend(use_pynccl=False)
-    case(rank, kv_cache_dtype, spec_width, fraction, *extra)
+    # Record the slow rank's Python stack without ordering the two ranks.
+    stack_file = (
+        Path(rendezvous.removeprefix("file://"))
+        .with_name(f"stack-{rank}.log")
+        .open("w")
+    )
+    faulthandler.dump_traceback_later(45, repeat=True, file=stack_file)
+    _probe("worker ready", gpu=torch.cuda.get_device_name(rank))
+    try:
+        case(rank, kv_cache_dtype, spec_width, fraction, *extra)
+        _probe("done")
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        stack_file.close()
     # Clean runs only: after a failure a pending collective would make teardown wait.
     dist.destroy_process_group()
 
@@ -390,19 +428,27 @@ def _worker(
 def _spawn(tmp_path, case, kv_cache_dtype, spec_width, fraction, *extra):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("requires two GPUs")
-    mp.spawn(
-        _worker,
-        args=(
-            f"file://{tmp_path / 'rendezvous'}",
-            case,
-            kv_cache_dtype,
-            spec_width,
-            fraction,
-            *extra,
-        ),
-        nprocs=2,
-        join=True,
-    )
+    try:
+        mp.spawn(
+            _worker,
+            args=(
+                f"file://{tmp_path / 'rendezvous'}",
+                case,
+                kv_cache_dtype,
+                spec_width,
+                fraction,
+                *extra,
+            ),
+            nprocs=2,
+            join=True,
+        )
+    finally:
+        for path in sorted(tmp_path.glob("stack-*.log")):
+            print(
+                f"KVP-STACK {path.name}\n{path.read_text()}",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 # One-GPU test tolerances: BF16 activations and probabilities; FP8 rows and queries.
